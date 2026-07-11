@@ -1,0 +1,278 @@
+import os
+import time
+import pandas as pd
+import requests
+
+
+API_URL = "https://www.sfda.gov.sa/GetDrugs.php"
+
+# بدون فلترة: يسحب كل Human Drugs
+TRADE_NAME = ""
+SCIENTIFIC_NAME = ""
+AGENT = ""
+MANUFACTURER_NAME = ""
+REG_NO = ""
+
+OUTPUT_FILE = "sfda_human_drugs_final.xlsx"
+
+SLEEP_SECONDS = 1.5
+
+# يوقف لو عدد صفحات متتالية مفيهاش أي registerNumber جديد
+MAX_PAGES_WITHOUT_NEW_RECORDS = 10
+
+
+HEADERS = {
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "Origin": "https://www.sfda.gov.sa",
+    "Referer": "https://www.sfda.gov.sa/en/drugs-list",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/143.0.0.0 Safari/537.36"
+    ),
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def get_nested(data, *keys, default=None):
+    current = data
+
+    for key in keys:
+        if not isinstance(current, dict):
+            return default
+
+        current = current.get(key)
+
+        if current is None:
+            return default
+
+    return current
+
+
+def object_to_text(obj):
+    if obj is None:
+        return None
+
+    if isinstance(obj, dict):
+        name_en = obj.get("nameEn")
+        name_ar = obj.get("nameAr")
+
+        if name_en and name_ar:
+            return f"{name_en} | {name_ar}"
+        if name_en:
+            return name_en
+        if name_ar:
+            return name_ar
+
+        return str(obj)
+
+    return str(obj)
+
+
+def classify_product_type(item):
+    domain = (get_nested(item, "domain", "nameEn") or "").lower()
+    drug_branch = (object_to_text(item.get("drugBranch")) or "").lower()
+    drug_type = (get_nested(item, "drugType", "nameEn") or "").lower()
+
+    text = f"{domain} {drug_branch} {drug_type}"
+
+    if "herbal" in text or "health" in text:
+        return "Herbal / Health"
+
+    if "vet" in text or "veterinary" in text:
+        return "Veterinary"
+
+    if "human" in text or "generic" in text or "nce" in text:
+        return "Drug / Human"
+
+    return "Unknown"
+
+
+def extract_selected_columns(item):
+    return {
+        "registerNumber": item.get("registerNumber"),
+        "registerYear": item.get("registerYear"),
+        "oldRegisterNumber": item.get("oldRegisterNumber"),
+        "referenceNumber": item.get("referenceNumber"),
+        "gtin": item.get("gtin"),
+        "certificateDate": item.get("certificateDate"),
+
+        "tradeName": item.get("tradeName"),
+        "administrationRoute": object_to_text(item.get("administrationRoute")),
+
+        "scientificName": item.get("scientificName"),
+        "scientificNames": object_to_text(item.get("scientificNames")),
+        "scientificDescriptionCodeRoot": item.get("scientificDescriptionCodeRoot"),
+
+        "packageSize": item.get("packageSize"),
+        "pharmaceuticalForm": object_to_text(item.get("pharmaceuticalForm")),
+        "drugType": object_to_text(item.get("drugType")),
+        "packageType": object_to_text(item.get("packageType")),
+        "sizeUnit": object_to_text(item.get("sizeUnit")),
+
+        "size": item.get("size"),
+        "strength": item.get("strength"),
+        "shelfLife": item.get("shelfLife"),
+
+        "cifPrice": item.get("cifPrice"),
+        "wholesalePrice": item.get("wholesalePrice"),
+        "price": item.get("price"),
+        "publicPricingDate": item.get("publicPricingDate"),
+
+        "packageTypeId": item.get("packageTypeId"),
+        "sizeUnitId": item.get("sizeUnitId"),
+        "strengthUnitId": item.get("strengthUnitId"),
+        "administrationRouteId": item.get("administrationRouteId"),
+        "pharmaceuticalFormId": item.get("pharmaceuticalFormId"),
+
+        "isActive": item.get("isActive"),
+        "isFlagged": item.get("isFlagged"),
+        "isDeleted": item.get("isDeleted"),
+        "deleterUserId": item.get("deleterUserId"),
+
+        "domain": object_to_text(item.get("domain")),
+        "domainId": item.get("domainId"),
+
+        "drugBranch": object_to_text(item.get("drugBranch")),
+        "drugBranchId": item.get("drugBranchId"),
+
+        "drugTypeId": item.get("drugTypeId"),
+
+        "product_category": classify_product_type(item),
+    }
+
+
+def fetch_page(page_number):
+    payload = {
+        "TradeName": TRADE_NAME,
+        "scientificName": SCIENTIFIC_NAME,
+        "Agent": AGENT,
+        "ManufacturerName": MANUFACTURER_NAME,
+        "RegNo": REG_NO,
+        "page": page_number,
+    }
+
+    response = requests.post(
+        API_URL,
+        headers=HEADERS,
+        data=payload,
+        timeout=60
+    )
+
+    response.raise_for_status()
+    return response.json()
+
+
+def extract_results(json_data):
+    return (
+        json_data
+        .get("data", {})
+        .get("result", {})
+        .get("results", [])
+    )
+
+
+def save_checkpoint(rows, page):
+    if not rows:
+        return
+
+    checkpoint_file = f"sfda_human_checkpoint_page_{page}.xlsx"
+
+    df = pd.DataFrame(rows)
+
+    if "registerNumber" in df.columns:
+        df.drop_duplicates(subset=["registerNumber"], inplace=True)
+    else:
+        df.drop_duplicates(inplace=True)
+
+    df.to_excel(checkpoint_file, index=False)
+
+    print(f"Checkpoint saved: {checkpoint_file}")
+
+
+def main():
+    all_rows = []
+    seen_register_numbers = set()
+
+    page = 1
+    pages_without_new_records = 0
+
+    while True:
+        print(f"Fetching Human Drug page {page}...")
+
+        try:
+            json_data = fetch_page(page)
+            results = extract_results(json_data)
+
+        except requests.RequestException as e:
+            print(f"Request error on page {page}: {e}")
+            save_checkpoint(all_rows, page)
+            break
+
+        except ValueError as e:
+            print(f"JSON parse error on page {page}: {e}")
+            save_checkpoint(all_rows, page)
+            break
+
+        if not results:
+            print("No more results.")
+            break
+
+        new_records_in_page = 0
+
+        for item in results:
+            register_number = str(item.get("registerNumber") or "").strip()
+
+            if not register_number:
+                continue
+
+            if register_number not in seen_register_numbers:
+                seen_register_numbers.add(register_number)
+                all_rows.append(extract_selected_columns(item))
+                new_records_in_page += 1
+
+        print(f"Page {page}: {len(results)} raw records")
+        print(f"New unique records in this page: {new_records_in_page}")
+        print(f"Total unique Human Drug records so far: {len(all_rows)}")
+
+        if new_records_in_page == 0:
+            pages_without_new_records += 1
+            print(f"Pages without new records: {pages_without_new_records}")
+        else:
+            pages_without_new_records = 0
+
+        if pages_without_new_records >= MAX_PAGES_WITHOUT_NEW_RECORDS:
+            print(
+                f"Stopping because no new unique records were found for "
+                f"{MAX_PAGES_WITHOUT_NEW_RECORDS} consecutive pages."
+            )
+            break
+
+        if page % 20 == 0:
+            save_checkpoint(all_rows, page)
+
+        page += 1
+        time.sleep(SLEEP_SECONDS)
+
+    if not all_rows:
+        print("No data found.")
+        return
+
+    df = pd.DataFrame(all_rows)
+
+    df.drop_duplicates(subset=["registerNumber"], inplace=True)
+
+    df.to_excel(OUTPUT_FILE, index=False)
+
+    print("-" * 50)
+    print("Done.")
+    print(f"Total unique Human Drug records: {len(df)}")
+    print(f"Saved to: {OUTPUT_FILE}")
+    print("Full path:", os.path.abspath(OUTPUT_FILE))
+    print("-" * 50)
+
+
+if __name__ == "__main__":
+    main()
